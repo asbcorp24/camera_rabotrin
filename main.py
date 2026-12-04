@@ -10,6 +10,9 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
     QLineEdit, QVBoxLayout, QHBoxLayout, QInputDialog, QMessageBox)
 from matcher import compare
+from fisheye import Rectifier
+from cycle_match import CycleMatcher
+import numpy as np
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -23,12 +26,20 @@ class Window(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.frame)
         self.mode = None
+        self.rectifier = Rectifier()
+        self.fov = 0
+        self.cx = self.cy = .5
+        self.roi = None
+        self.last_frame = None
+        self.auto = None
+        self.stages = []
         self.samples = []
         self.missing = self.total = 0
         self.started = 0
         self.db = sqlite3.connect(DATA / "operations.sqlite")
         self.db.execute("CREATE TABLE IF NOT EXISTS templates(name TEXT PRIMARY KEY, duration REAL, points TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS variants(id INTEGER PRIMARY KEY, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.commit()
         self.source = QLineEdit("0")
         self.video = QLabel("Камера отключена")
@@ -49,7 +60,11 @@ class Window(QWidget):
         for title, action in [("Записать эталон", lambda: self.begin("reference")),
                               ("Пробный цикл", lambda: self.begin("cycle")),
                               ("Завершить запись", self.finish),
-                              ("Журнал", self.journal)]:
+                              ("Журнал", self.journal),
+                              ("Авто", self.start_auto),
+                              ("Этап", self.mark_stage),
+                              ("Объектив", self.lens),
+                              ("Область", self.select_roi)]:
             btn = QPushButton(title)
             btn.clicked.connect(action)
             bar.addWidget(btn)
@@ -82,6 +97,7 @@ class Window(QWidget):
     def stop_camera(self):
         self.timer.stop()
         self.mode = None
+        self.auto = None
         if self.cap is not None:
             self.cap.release()
             self.cap = None
@@ -95,6 +111,17 @@ class Window(QWidget):
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
             return
+        if self.fov:
+            frame = self.rectifier.apply(frame,self.fov,self.cx,self.cy)
+        self.last_frame = frame.copy()
+        if self.roi:
+            x,y,w,h = self.roi
+            if x+w <= frame.shape[1] and y+h <= frame.shape[0]:
+                frame = frame[y:y+h,x:x+w]
+            else:
+                self.stop_camera()
+                self.status.setText("Область вне кадра; настройте заново")
+                return
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         ts = max(self.last_ts + 1, int((time.monotonic() - self.clock)*1000))
         self.last_ts = ts
@@ -116,6 +143,16 @@ class Window(QWidget):
             hands[label] = [v for p in landmarks for v in (p.x,p.y)]
             for p in landmarks:
                 cv2.circle(rgb, (int(p.x*w),int(p.y*h)), 3, (30,220,100), -1)
+        if self.auto:
+            points = hands["Left"] + hands["Right"] if hands.get("Left") is not None and hands.get("Right") is not None else None
+            hit = self.auto.feed(time.monotonic(),points)
+            if hit:
+                distance,name,duration,ref,sample,stages = hit
+                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить"))
+                self.db.commit()
+                self.status.setText(f"Совпадение: {name}; {duration:.1f} с; DTW {distance:.4f}")
+            elif points is None:
+                self.status.setText("Авто: недостаточная видимость; окно сброшено")
         if self.mode:
             self.total += 1
             if hands.get("Left") is not None and hands.get("Right") is not None:
@@ -127,14 +164,19 @@ class Window(QWidget):
         self.video.setPixmap(QPixmap.fromImage(image).scaled(self.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
 
     def begin(self, mode):
-        if not self.timer.isActive() or self.mode:
+        if not self.timer.isActive() or self.mode or self.auto:
             return
         self.mode = mode
+        self.stages = []
         self.samples = []
         self.total = self.missing = 0
         self.started = time.monotonic()
 
     def finish(self):
+        if self.auto:
+            self.auto = None
+            self.status.setText("Автоматический режим остановлен")
+            return
         if not self.mode:
             return
         mode,self.mode = self.mode,None
@@ -146,19 +188,71 @@ class Window(QWidget):
         if mode == "reference":
             name,ok = QInputDialog.getText(self,"Эталон","Название операции:")
             if ok and name.strip():
-                self.db.execute("INSERT OR REPLACE INTO templates VALUES(?,?,?)",(name.strip(),duration,json.dumps(self.samples)))
+                tol,accepted = QInputDialog.getDouble(self,"Допуск","Расстояние DTW (нормированные координаты):",.04,.001,.3,3)
+                if not accepted:
+                    return
+                self.db.execute("INSERT INTO variants(name,duration,points,tolerance,stages) VALUES(?,?,?,?,?)",(name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
                 self.db.commit()
                 self.status.setText("Эталон сохранён")
             return
-        templates = self.db.execute("SELECT name,duration,points FROM templates").fetchall()
+        templates = self.templates()
         if not templates:
             self.status.setText("Сначала запишите эталон")
             return
-        distance,name,ref_duration = min((compare(json.loads(points),self.samples),name,t) for name,t,points in templates)
-        status = "Сходство с эталоном" if distance <= 0.04 else "Требуется проверка"
+        distance,name,ref_duration,tol = min((compare(points,self.samples),name,t,tol) for name,t,points,tol,stages in templates)
+        status = "Сходство с эталоном" if distance <= tol else "Требуется проверка"
         self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,visibility,status))
         self.db.commit()
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
+
+    def templates(self):
+        rows = self.db.execute("SELECT name,duration,points,tolerance,stages FROM variants").fetchall()
+        rows += [(n,t,p,.04,"[]") for n,t,p in self.db.execute("SELECT name,duration,points FROM templates")]
+        return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
+
+    def start_auto(self):
+        if not self.timer.isActive() or self.mode:
+            return
+        self.auto = CycleMatcher(self.templates())
+        if not self.auto.templates:
+            self.auto = None
+            self.status.setText("Нет пригодных эталонов с движением")
+        else:
+            self.status.setText("Автоматический поиск совпадений с эталонами")
+
+    def mark_stage(self):
+        if self.mode == "reference":
+            self.stages.append({"sample":len(self.samples),"seconds":time.monotonic()-self.started})
+            self.status.setText(f"Граница этапа {len(self.stages)}")
+
+    def lens(self):
+        if self.mode or self.auto:
+            return
+        fov,ok = QInputDialog.getInt(self,"Объектив","Угол исправленного вида (0 — выключено)",self.fov,0,150)
+        if not ok:
+            return
+        cx,ok = QInputDialog.getDouble(self,"Центр","X (0..1)",self.cx,0,1,3)
+        if not ok:
+            return
+        cy,ok = QInputDialog.getDouble(self,"Центр","Y (0..1)",self.cy,0,1,3)
+        if ok:
+            self.fov = max(20,fov) if fov else 0
+            self.cx,self.cy = cx,cy
+            self.roi = None
+            self.status.setText("Геометрия изменена; запишите новые эталоны для этой конфигурации")
+
+    def select_roi(self):
+        if self.mode or self.auto or self.last_frame is None:
+            return
+        self.timer.stop()
+        try:
+            x,y,w,h = cv2.selectROI("Select work area (Enter / Esc)",self.last_frame,False,False)
+            self.roi = (x,y,w,h) if w and h else None
+            cv2.destroyWindow("Select work area (Enter / Esc)")
+        finally:
+            if self.cap is not None:
+                self.timer.start()
+        self.status.setText("Область изменена; используйте эталоны с той же геометрией")
 
     def journal(self):
         rows = self.db.execute("SELECT created,name,duration,distance,status FROM cycles ORDER BY id DESC LIMIT 20").fetchall()
