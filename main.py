@@ -8,11 +8,13 @@ import mediapipe as mp
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
-    QLineEdit, QVBoxLayout, QHBoxLayout, QInputDialog, QMessageBox, QCheckBox)
+    QLineEdit, QVBoxLayout, QHBoxLayout, QInputDialog, QMessageBox, QCheckBox, QComboBox)
 from matcher import compare
 from fisheye import Rectifier
 from cycle_match import CycleMatcher
 import numpy as np
+import uuid
+from sectors import Sector, draw_polygon
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -20,7 +22,7 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.3 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
         self.timer = QTimer(self)
@@ -41,6 +43,20 @@ class Window(QWidget):
         self.db.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS variants(id INTEGER PRIMARY KEY, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.commit()
+        self.sectors_path = DATA / "sectors.json"
+        self.sectors = []
+        self.active_sector = None
+        self.db.execute("CREATE TABLE IF NOT EXISTS sector_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS sector_cycles(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
+        self.db.commit()
+        try:
+            configs = json.loads(self.sectors_path.read_text(encoding="utf-8"))
+            for config in configs:
+                p = np.asarray(config["polygon"],float)
+                if p.ndim == 2 and p.shape[1] == 2 and len(p)>=3 and np.isfinite(p).all() and ((p>=0)&(p<=1)).all():
+                    self.sectors.append(Sector(config))
+        except (OSError, ValueError, KeyError, TypeError):
+            self.sectors = []
         self.settings_path = DATA / "camera.json"
         settings = {}
         settings_error = False
@@ -56,6 +72,8 @@ class Window(QWidget):
         self.source = QLineEdit(saved_source if isinstance(saved_source, str) else "0")
         self.auto_connect = QCheckBox("Подключаться при запуске")
         self.auto_connect.setChecked(settings.get("auto_connect") is True)
+        self.sector_choice = QComboBox()
+        self.refresh_sectors()
         self.video = QLabel("Камера отключена")
         self.video.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video.setMinimumSize(640, 360)
@@ -71,6 +89,16 @@ class Window(QWidget):
             bar.addWidget(btn)
         layout.addLayout(bar)
         layout.addWidget(self.video, 1)
+        sector_bar = QHBoxLayout()
+        sector_bar.addWidget(self.sector_choice)
+        for title, action in [("Добавить сектор", self.add_sector), ("Удалить сектор", self.delete_sector), ("Авто всех", self.start_all), ("Стоп всех", self.stop_all)]:
+            btn = QPushButton(title)
+            btn.clicked.connect(action)
+            sector_bar.addWidget(btn)
+        layout.addLayout(sector_bar)
+        self.sector_status = QLabel("")
+        self.sector_status.setWordWrap(True)
+        layout.addWidget(self.sector_status)
         bar = QHBoxLayout()
         for title, action in [("Записать эталон", lambda: self.begin("reference")),
                               ("Пробный цикл", lambda: self.begin("cycle")),
@@ -144,6 +172,9 @@ class Window(QWidget):
         self.timer.stop()
         self.mode = None
         self.auto = None
+        self.active_sector = None
+        for sector in self.sectors:
+            sector.close()
         if self.cap is not None:
             self.cap.release()
             self.cap = None
@@ -156,6 +187,9 @@ class Window(QWidget):
         if not ok:
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
+            return
+        if self.sectors:
+            self.sector_frame(frame)
             return
         if self.fov:
             frame = self.rectifier.apply(frame,self.fov,self.cx,self.cy)
@@ -212,6 +246,10 @@ class Window(QWidget):
     def begin(self, mode):
         if not self.timer.isActive() or self.mode or self.auto:
             return
+        self.active_sector = self.selected_sector()
+        if self.sectors and (self.active_sector is None or self.active_sector.auto is not None):
+            self.status.setText("Выберите сектор и остановите его автоанализ")
+            return
         self.mode = mode
         self.stages = []
         self.samples = []
@@ -219,6 +257,12 @@ class Window(QWidget):
         self.started = time.monotonic()
 
     def finish(self):
+        if not self.mode and self.sectors:
+            sector = self.selected_sector()
+            if sector:
+                sector.auto = None
+                sector.state = "Остановлен"
+            return
         if self.auto:
             self.auto = None
             self.status.setText("Автоматический режим остановлен")
@@ -237,27 +281,41 @@ class Window(QWidget):
                 tol,accepted = QInputDialog.getDouble(self,"Допуск","Расстояние DTW (нормированные координаты):",.04,.001,.3,3)
                 if not accepted:
                     return
-                self.db.execute("INSERT INTO variants(name,duration,points,tolerance,stages) VALUES(?,?,?,?,?)",(name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
+                if self.active_sector:
+                    self.db.execute("INSERT INTO sector_templates(sector,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?)",(self.active_sector.config["id"],name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
+                else:
+                    self.db.execute("INSERT INTO variants(name,duration,points,tolerance,stages) VALUES(?,?,?,?,?)",(name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
                 self.db.commit()
                 self.status.setText("Эталон сохранён")
             return
-        templates = self.templates()
+        templates = self.templates(self.active_sector)
         if not templates:
             self.status.setText("Сначала запишите эталон")
             return
         distance,name,ref_duration,tol = min((compare(points,self.samples),name,t,tol) for name,t,points,tol,stages in templates)
         status = "Сходство с эталоном" if distance <= tol else "Требуется проверка"
-        self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,visibility,status))
+        if self.active_sector:
+            self.log_sector(self.active_sector,name,duration,distance,visibility,status)
+        else:
+            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,visibility,status))
         self.db.commit()
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
 
-    def templates(self):
+    def templates(self, sector=None):
+        if sector:
+            rows = self.db.execute("SELECT name,duration,points,tolerance,stages FROM sector_templates WHERE sector=?",(sector.config["id"],)).fetchall()
+            return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
         rows = self.db.execute("SELECT name,duration,points,tolerance,stages FROM variants").fetchall()
         rows += [(n,t,p,.04,"[]") for n,t,p in self.db.execute("SELECT name,duration,points FROM templates")]
         return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
 
     def start_auto(self):
         if not self.timer.isActive() or self.mode:
+            return
+        if self.sectors:
+            sector = self.selected_sector()
+            if sector:
+                self.enable_sector(sector)
             return
         self.auto = CycleMatcher(self.templates())
         if not self.auto.templates:
@@ -272,6 +330,9 @@ class Window(QWidget):
             self.status.setText(f"Граница этапа {len(self.stages)}")
 
     def lens(self):
+        if self.sectors:
+            self.status.setText("Коррекция объектива пока доступна только в режиме одной области")
+            return
         if self.mode or self.auto:
             return
         fov,ok = QInputDialog.getInt(self,"Объектив","Угол исправленного вида (0 — выключено)",self.fov,0,150)
@@ -288,6 +349,9 @@ class Window(QWidget):
             self.status.setText("Геометрия изменена; запишите новые эталоны для этой конфигурации")
 
     def select_roi(self):
+        if self.sectors:
+            self.status.setText("Для нескольких областей используйте редактор секторов")
+            return
         if self.mode or self.auto or self.last_frame is None:
             return
         self.timer.stop()
@@ -300,7 +364,144 @@ class Window(QWidget):
                 self.timer.start()
         self.status.setText("Область изменена; используйте эталоны с той же геометрией")
 
+    def refresh_sectors(self):
+        self.sector_choice.clear()
+        if not self.sectors:
+            self.sector_choice.addItem("Одна область",None)
+        for sector in self.sectors:
+            self.sector_choice.addItem(sector.config["name"],sector.config["id"])
+
+    def selected_sector(self):
+        key=self.sector_choice.currentData()
+        return next((s for s in self.sectors if s.config["id"]==key),None)
+
+    def save_sectors(self):
+        tmp=self.sectors_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps([s.config for s in self.sectors],ensure_ascii=False,indent=2),encoding="utf-8")
+        tmp.replace(self.sectors_path)
+
+    def add_sector(self):
+        if not self.timer.isActive() or self.mode or self.auto or any(s.auto for s in self.sectors) or self.last_frame is None:
+            self.status.setText("Откройте камеру и остановите анализ перед редактированием")
+            return
+        if self.fov and not self.sectors:
+            self.status.setText("Сначала отключите общую коррекцию объектива")
+            return
+        self.timer.stop()
+        try:
+            polygon=draw_polygon(self.last_frame,[s.config for s in self.sectors])
+            if polygon is None:
+                self.status.setText("Сектор отменён или пересекает другой сектор")
+                return
+            name,ok=QInputDialog.getText(self,"Сектор","Название:",text=f"Пост {len(self.sectors)+1}")
+            if not ok or not name.strip():
+                return
+            sector=Sector({"id":uuid.uuid4().hex,"name":name.strip(),"polygon":polygon})
+            self.sectors.append(sector)
+            try:
+                self.save_sectors()
+            except OSError:
+                self.sectors.pop()
+                self.status.setText("Не удалось сохранить сектор")
+                return
+            self.refresh_sectors()
+            self.sector_choice.setCurrentIndex(len(self.sectors)-1)
+            self.status.setText("Сектор добавлен. Запишите отдельный эталон.")
+        finally:
+            if self.cap is not None:
+                self.timer.start()
+
+    def delete_sector(self):
+        if self.mode or self.auto or any(s.auto for s in self.sectors):
+            return
+        sector=self.selected_sector()
+        if sector is None:
+            return
+        if QMessageBox.question(self,"Удаление","Удалить сектор? История останется в базе.")!=QMessageBox.StandardButton.Yes:
+            return
+        index=self.sectors.index(sector)
+        self.sectors.remove(sector)
+        try:
+            self.save_sectors()
+        except OSError:
+            self.sectors.insert(index,sector)
+            self.status.setText("Не удалось сохранить изменения")
+            return
+        sector.close()
+        self.refresh_sectors()
+
+    def enable_sector(self,sector):
+        matcher=CycleMatcher(self.templates(sector))
+        sector.auto=matcher if matcher.templates else None
+        sector.state="Поиск совпадений" if sector.auto else "Нет эталона"
+
+    def start_all(self):
+        if not self.timer.isActive() or self.mode or self.auto:
+            return
+        for sector in self.sectors:
+            self.enable_sector(sector)
+
+    def stop_all(self):
+        for sector in self.sectors:
+            sector.auto=None
+            sector.state="Остановлен"
+
+    def log_sector(self,sector,name,duration,distance,visibility,status):
+        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status) VALUES(?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status))
+        self.db.commit()
+
+    def sector_frame(self,frame):
+        self.last_frame=frame.copy()
+        display=frame.copy()
+        now=time.monotonic()
+        ts=int((now-self.clock)*1000)
+        for index,sector in enumerate(self.sectors):
+            try:
+                points,polygon,dots=sector.process(frame,ts)
+            except Exception:
+                sector.close()
+                sector.state="Ошибка анализа"
+                if self.mode and self.active_sector is sector:
+                    self.total+=1
+                    self.missing+=1
+                continue
+            color=((255,180,0),(0,220,100),(180,80,255),(0,180,255))[index%4]
+            cv2.polylines(display,[polygon],True,color,2)
+            x,y=polygon[0]
+            cv2.putText(display,str(index+1),(int(x),max(18,int(y))),cv2.FONT_HERSHEY_SIMPLEX,.7,color,2)
+            for dot in dots:
+                cv2.circle(display,dot,3,color,-1)
+            if sector.auto:
+                hit=sector.auto.feed(now,points)
+                if hit:
+                    d,n,t,_,_,_=hit
+                    self.log_sector(sector,n,t,d,1.0,"Совпадение; проверить")
+                    sector.state=f"{n}: {t:.1f} с; DTW {d:.4f}"
+                elif points is None:
+                    sector.state="Неопределённо: руки не видны или неоднозначны"
+            elif points is None:
+                sector.state="Неопределённо"
+            elif not self.mode or self.active_sector is not sector:
+                sector.state="Две кисти видны"
+            if self.mode and self.active_sector is sector:
+                self.total+=1
+                if points is None:
+                    self.missing+=1
+                else:
+                    self.samples.append(points)
+                sector.state=f"Запись: {len(self.samples)}/{self.total} кадров"
+        self.sector_status.setText(" | ".join(f"{i+1}. {s.config['name']}: {s.state}" for i,s in enumerate(self.sectors)))
+        rgb=cv2.cvtColor(display,cv2.COLOR_BGR2RGB)
+        h,w=rgb.shape[:2]
+        image=QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
+        self.video.setPixmap(QPixmap.fromImage(image).scaled(self.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+
     def journal(self):
+        sector=self.selected_sector()
+        if sector:
+            rows=self.db.execute("SELECT created,name,duration,distance,status FROM sector_cycles WHERE sector=? ORDER BY id DESC LIMIT 20",(sector.config["id"],)).fetchall()
+            QMessageBox.information(self,sector.config["name"],"\n".join(f"{date} | {name} | {t:.1f} с | {d:.4f} | {status}" for date,name,t,d,status in rows) or "Нет записей")
+            return
         rows = self.db.execute("SELECT created,name,duration,distance,status FROM cycles ORDER BY id DESC LIMIT 20").fetchall()
         QMessageBox.information(self,"Последние циклы","\n".join(f"{date} | {name} | {t:.1f} с | {d:.4f} | {status}" for date,name,t,d,status in rows) or "Нет записей")
 
