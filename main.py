@@ -8,7 +8,7 @@ import mediapipe as mp
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
-    QLineEdit, QVBoxLayout, QHBoxLayout, QInputDialog, QMessageBox)
+    QLineEdit, QVBoxLayout, QHBoxLayout, QInputDialog, QMessageBox, QCheckBox)
 from matcher import compare
 from fisheye import Rectifier
 from cycle_match import CycleMatcher
@@ -41,7 +41,21 @@ class Window(QWidget):
         self.db.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS variants(id INTEGER PRIMARY KEY, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.commit()
-        self.source = QLineEdit("0")
+        self.settings_path = DATA / "camera.json"
+        settings = {}
+        settings_error = False
+        try:
+            if self.settings_path.exists():
+                settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                if not isinstance(settings, dict):
+                    raise ValueError("Invalid settings")
+        except (OSError, ValueError):
+            settings = {}
+            settings_error = True
+        saved_source = settings.get("source", "0")
+        self.source = QLineEdit(saved_source if isinstance(saved_source, str) else "0")
+        self.auto_connect = QCheckBox("Подключаться при запуске")
+        self.auto_connect.setChecked(settings.get("auto_connect") is True)
         self.video = QLabel("Камера отключена")
         self.video.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video.setMinimumSize(640, 360)
@@ -50,7 +64,8 @@ class Window(QWidget):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("Источник:"))
         bar.addWidget(self.source)
-        for title, action in [("Открыть", self.open_camera), ("Остановить", self.stop_camera)]:
+        bar.addWidget(self.auto_connect)
+        for title, action in [("Открыть", self.open_camera), ("Сохранить", self.save_camera_settings), ("Остановить", self.stop_camera)]:
             btn = QPushButton(title)
             btn.clicked.connect(action)
             bar.addWidget(btn)
@@ -70,11 +85,41 @@ class Window(QWidget):
             bar.addWidget(btn)
         layout.addLayout(bar)
         layout.addWidget(self.status)
+        self.auto_connect.toggled.connect(self.save_camera_settings)
+        if settings_error:
+            self.status.setText("Не удалось прочитать настройки камеры")
+        elif self.auto_connect.isChecked() and self.source.text().strip():
+            QTimer.singleShot(0, self.open_camera)
+
+    def save_camera_settings(self, checked=False):
+        source = self.source.text().strip()
+        if not source:
+            self.status.setText("Укажите источник камеры")
+            return False
+        try:
+            temporary = self.settings_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"source": source,
+                "auto_connect": self.auto_connect.isChecked()}, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(self.settings_path)
+        except OSError:
+            self.status.setText("Не удалось сохранить настройки камеры")
+            return False
+        self.status.setText("Настройки камеры сохранены")
+        return True
 
     def open_camera(self):
         self.stop_camera()
         source = self.source.text().strip()
-        self.cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
+        if not source:
+            self.status.setText("Укажите источник камеры")
+            return
+        saved = self.save_camera_settings()
+        if source.lower().startswith("rtsp://"):
+            self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+        else:
+            self.cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
         if not self.cap.isOpened():
             self.stop_camera()
             self.status.setText("Не удалось открыть источник")
@@ -93,6 +138,7 @@ class Window(QWidget):
         self.last_ts = -1
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         self.timer.start(max(10, round(1000 / fps)) if 1 <= fps <= 120 else 40)
+        self.status.setText("Камера подключена" if saved else "Камера подключена; настройки не сохранены")
 
     def stop_camera(self):
         self.timer.stop()
