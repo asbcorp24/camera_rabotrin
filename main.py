@@ -16,6 +16,8 @@ import numpy as np
 import uuid
 from sectors import Sector, draw_polygon
 from capture import LiveCapture
+from hand_backend import create_detector
+from gpu_monitor import GPUMonitor
 from concurrent.futures import ThreadPoolExecutor
 
 DATA = Path("data")
@@ -24,7 +26,7 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin v0.4 — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.5 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
         self.pool = ThreadPoolExecutor(max_workers=4)
@@ -36,6 +38,8 @@ class Window(QWidget):
         self.timer.timeout.connect(self.frame)
         self.mode = None
         self.rectifier = Rectifier()
+        self.gpu_monitor = GPUMonitor()
+        self.backend_mode = 'cpu'
         self.fov = 0
         self.cx = self.cy = .5
         self.roi = None
@@ -54,6 +58,7 @@ class Window(QWidget):
         self.sectors = []
         self.active_sector = None
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS gpu_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_cycles(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
         self.db.commit()
         try:
@@ -81,6 +86,13 @@ class Window(QWidget):
         self.auto_connect.setChecked(settings.get("auto_connect") is True)
         self.hardware = QCheckBox("D3D11VA")
         self.hardware.setChecked(settings.get("hardware_decode", True) is True)
+        self.backend_choice = QComboBox()
+        for title,mode in (("MediaPipe CPU","cpu"),("DirectML GPU (эксп.)","dml"),("Auto","auto")):
+            self.backend_choice.addItem(title,mode)
+        idx=self.backend_choice.findData(settings.get("hand_backend","cpu"))
+        self.backend_choice.setCurrentIndex(max(0,idx))
+        self.opencl = QCheckBox("OpenCL")
+        self.opencl.setChecked(settings.get("opencl",False) is True)
         self.parallel = QCheckBox("Параллельные секторы")
         self.parallel.setChecked(settings.get("parallel", True) is True)
         self.fps_choice = QComboBox()
@@ -106,12 +118,19 @@ class Window(QWidget):
         layout.addLayout(bar)
         perf = QHBoxLayout()
         perf.addWidget(self.hardware)
+        perf.addWidget(self.backend_choice)
+        perf.addWidget(self.opencl)
         perf.addWidget(self.parallel)
         perf.addWidget(QLabel("Лимит FPS:"))
         perf.addWidget(self.fps_choice)
         self.perf_label = QLabel("Распознавание: MediaPipe CPU")
         perf.addWidget(self.perf_label,1)
         layout.addLayout(perf)
+        self.gpu_label=QLabel(self.gpu_monitor.value)
+        layout.addWidget(self.gpu_label)
+        self.gpu_timer=QTimer(self)
+        self.gpu_timer.timeout.connect(lambda: self.gpu_label.setText(self.gpu_monitor.value))
+        self.gpu_timer.start(1000)
         layout.addWidget(self.video, 1)
         sector_bar = QHBoxLayout()
         sector_bar.addWidget(self.sector_choice)
@@ -139,6 +158,8 @@ class Window(QWidget):
         layout.addWidget(self.status)
         self.auto_connect.toggled.connect(self.save_camera_settings)
         self.hardware.toggled.connect(self.save_camera_settings)
+        self.backend_choice.currentIndexChanged.connect(self.save_camera_settings)
+        self.opencl.toggled.connect(self.save_camera_settings)
         self.parallel.toggled.connect(self.save_camera_settings)
         self.fps_choice.currentIndexChanged.connect(self.change_fps)
         if settings_error:
@@ -154,7 +175,7 @@ class Window(QWidget):
         try:
             temporary = self.settings_path.with_suffix(".tmp")
             temporary.write_text(json.dumps({"source": source,
-                "auto_connect": self.auto_connect.isChecked(), "hardware_decode":self.hardware.isChecked(), "parallel":self.parallel.isChecked(), "analysis_fps":self.fps_choice.currentData()}, ensure_ascii=False, indent=2), encoding="utf-8")
+                "auto_connect": self.auto_connect.isChecked(), "hardware_decode":self.hardware.isChecked(), "parallel":self.parallel.isChecked(), "analysis_fps":self.fps_choice.currentData(), "hand_backend":self.backend_choice.currentData(), "opencl":self.opencl.isChecked()}, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(self.settings_path)
         except OSError:
             self.status.setText("Не удалось сохранить настройки камеры")
@@ -183,11 +204,12 @@ class Window(QWidget):
             self.status.setText("Не удалось открыть источник")
             return
         try:
-            options = mp.tasks.vision.HandLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path="models/hand_landmarker.task"),
-                running_mode=mp.tasks.vision.RunningMode.VIDEO,
-                num_hands=2)
-            self.detector = mp.tasks.vision.HandLandmarker.create_from_options(options)
+            requested=self.backend_choice.currentData()
+            self.detector=create_detector(requested,4)
+            self.backend_mode='dml' if hasattr(self.detector,'backend') else 'cpu'
+            for sector in self.sectors:
+                sector.backend_mode=self.backend_mode
+            self.rectifier.opencl=self.opencl.isChecked()
         except Exception as e:
             self.stop_camera()
             self.status.setText(str(e))
@@ -231,7 +253,7 @@ class Window(QWidget):
                 self.last_frame_time=None
                 self.video.clear()
                 self.video.setText(state)
-                self.perf_label.setText(f"{state} | MediaPipe CPU")
+                self.perf_label.setText(f"{state} | {self.backend_mode}")
             self.generation=generation
             if frame is None or seq==self.last_seq:
                 return
@@ -245,7 +267,7 @@ class Window(QWidget):
             instant=1/max(.001,now-self.last_frame_time)
             self.frame_rate=.85*self.frame_rate+.15*instant
         self.last_frame_time=now
-        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | MediaPipe CPU")
+        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | {getattr(self.detector,'backend','MediaPipe CPU')} | {self.rectifier.backend}")
         if not ok:
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
@@ -274,6 +296,7 @@ class Window(QWidget):
             self.status.setText(str(e))
             return
         hands = {}
+        ambiguous = len(result.hand_landmarks)!=2
         h,w = rgb.shape[:2]
         for landmarks, categories in zip(result.hand_landmarks, result.handedness):
             if not categories or categories[0].score < 0.6:
@@ -285,6 +308,8 @@ class Window(QWidget):
             hands[label] = [v for p in landmarks for v in (p.x,p.y)]
             for p in landmarks:
                 cv2.circle(rgb, (int(p.x*w),int(p.y*h)), 3, (30,220,100), -1)
+        if ambiguous:
+            hands.clear()
         if self.auto:
             points = hands["Left"] + hands["Right"] if hands.get("Left") is not None and hands.get("Right") is not None else None
             hit = self.auto.feed(time.monotonic(),points)
@@ -343,7 +368,9 @@ class Window(QWidget):
                 tol,accepted = QInputDialog.getDouble(self,"Допуск","Расстояние DTW (нормированные координаты):",.04,.001,.3,3)
                 if not accepted:
                     return
-                if self.active_sector:
+                if self.backend_mode=="dml":
+                    self.db.execute("INSERT INTO gpu_templates(sector,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?)",(self.active_sector.config["id"] if self.active_sector else "",name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
+                elif self.active_sector:
                     self.db.execute("INSERT INTO sector_templates(sector,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?)",(self.active_sector.config["id"],name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
                 else:
                     self.db.execute("INSERT INTO variants(name,duration,points,tolerance,stages) VALUES(?,?,?,?,?)",(name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
@@ -364,6 +391,9 @@ class Window(QWidget):
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
 
     def templates(self, sector=None):
+        if self.backend_mode=='dml':
+            rows=self.db.execute('SELECT name,duration,points,tolerance,stages FROM gpu_templates WHERE sector=?',(sector.config['id'] if sector else '',)).fetchall()
+            return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
         if sector:
             rows = self.db.execute("SELECT name,duration,points,tolerance,stages FROM sector_templates WHERE sector=?",(sector.config["id"],)).fetchall()
             return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
@@ -459,6 +489,7 @@ class Window(QWidget):
             if not ok or not name.strip():
                 return
             sector=Sector({"id":uuid.uuid4().hex,"name":name.strip(),"polygon":polygon})
+            sector.backend_mode=self.backend_mode
             self.sectors.append(sector)
             try:
                 self.save_sectors()
@@ -570,6 +601,7 @@ class Window(QWidget):
 
     def closeEvent(self,event):
         self.stop_camera()
+        self.gpu_monitor.close()
         self.pool.shutdown(wait=True)
         self.db.close()
         event.accept()
