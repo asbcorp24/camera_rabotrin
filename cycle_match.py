@@ -9,6 +9,7 @@ class CycleMatcher:
                           if t>=.5 and len(p)>=10 and np.max(np.ptp(np.asarray(p),axis=0))>=.03]
         self.buffer = deque(maxlen=2400)
         self.last_check = -1e9
+        self.last_times = []
         self.max_duration = max((t*1.5 for _,t,_,_,_ in self.templates),default=1)
 
     def feed(self, timestamp, points):
@@ -42,6 +43,8 @@ class CycleMatcher:
                 distance=compare(a,b)
                 if distance<=tol and (best is None or distance<best[0]):
                     best=(distance,name,timestamp-segment[0][0],ref,sample,stages)
+                    best_segment=segment
         if best is not None:
+            self.last_times = [ts for ts,p in best_segment]
             self.buffer.clear()
         return best
