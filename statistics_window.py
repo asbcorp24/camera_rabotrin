@@ -55,7 +55,7 @@ class StatisticsWindow(QDialog):
             filters.addWidget(widget)
         layout.addLayout(filters)
         buttons=QHBoxLayout()
-        for title,action in (("Обновить",self.refresh),("Сегодня",self.today),("7 дней",self.week),("30 дней",self.month),("CSV",self.export)):
+        for title,action in (("Обновить",self.refresh),("Сегодня",self.today),("7 дней",self.week),("30 дней",self.month),("CSV",self.export),("Траектории",self.show_motion)):
             b=QPushButton(title)
             b.clicked.connect(action)
             buttons.addWidget(b)
@@ -200,6 +200,11 @@ class StatisticsWindow(QDialog):
             if not self.rows:
                 a.text(.5,.5,"Нет данных",transform=a.transAxes,ha="center",va="center")
         self.canvas.draw_idle()
+
+    def show_motion(self):
+        from motion_charts import MotionCharts
+        self.motion_window=MotionCharts(self.db,self.rows,self)
+        self.motion_window.exec()
 
     def export(self):
         path,_=QFileDialog.getSaveFileName(self,"Сохранить CSV","operations.csv","CSV (*.csv)")
