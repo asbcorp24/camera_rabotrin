@@ -3,10 +3,12 @@ import json
 import cv2
 import numpy as np
 import mediapipe as mp
+from hand_backend import create_detector
 
 class Sector:
     def __init__(self, config):
         self.config = config
+        self.backend_mode = 'cpu'
         self.detector = None
         self.last_ts = -1
         self.state = "Готов"
@@ -30,10 +32,7 @@ class Sector:
         cv2.fillPoly(mask,[polygon-[x,y]],255)
         crop = cv2.bitwise_and(crop,crop,mask=mask)
         if self.detector is None:
-            self.detector = mp.tasks.vision.HandLandmarker.create_from_options(
-                mp.tasks.vision.HandLandmarkerOptions(
-                    base_options=mp.tasks.BaseOptions(model_asset_path="models/hand_landmarker.task"),
-                    running_mode=mp.tasks.vision.RunningMode.VIDEO,num_hands=4))
+            self.detector = create_detector(self.backend_mode,4)
         self.last_ts = max(self.last_ts+1,ts)
         result = self.detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB,data=cv2.cvtColor(crop,cv2.COLOR_BGR2RGB)),self.last_ts)
         hands = {}
