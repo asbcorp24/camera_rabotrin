@@ -18,6 +18,7 @@ from sectors import Sector, draw_polygon
 from capture import LiveCapture
 from hand_backend import create_detector
 from gpu_monitor import GPUMonitor
+from analytics import migrate
 from concurrent.futures import ThreadPoolExecutor
 
 DATA = Path("data")
@@ -26,7 +27,7 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin v0.5 — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.6 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
         self.pool = ThreadPoolExecutor(max_workers=4)
@@ -60,6 +61,8 @@ class Window(QWidget):
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS gpu_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_cycles(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
+        migrate(self.db)
+        self.statistics_window=None
         self.db.commit()
         try:
             configs = json.loads(self.sectors_path.read_text(encoding="utf-8"))
@@ -147,6 +150,7 @@ class Window(QWidget):
                               ("Пробный цикл", lambda: self.begin("cycle")),
                               ("Завершить запись", self.finish),
                               ("Журнал", self.journal),
+                              ("Статистика", self.show_statistics),
                               ("Авто", self.start_auto),
                               ("Этап", self.mark_stage),
                               ("Объектив", self.lens),
@@ -315,7 +319,7 @@ class Window(QWidget):
             hit = self.auto.feed(time.monotonic(),points)
             if hit:
                 distance,name,duration,ref,sample,stages = hit
-                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить"))
+                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить",self.backend_mode))
                 self.db.commit()
                 self.status.setText(f"Совпадение: {name}; {duration:.1f} с; DTW {distance:.4f}")
             elif points is None:
@@ -386,7 +390,7 @@ class Window(QWidget):
         if self.active_sector:
             self.log_sector(self.active_sector,name,duration,distance,visibility,status)
         else:
-            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status) VALUES(?,?,?,?,?)",(name,duration,distance,visibility,status))
+            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?)",(name,duration,distance,visibility,status,self.backend_mode))
         self.db.commit()
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
 
@@ -540,7 +544,7 @@ class Window(QWidget):
             sector.state="Остановлен"
 
     def log_sector(self,sector,name,duration,distance,visibility,status):
-        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status) VALUES(?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status))
+        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status,self.backend_mode))
         self.db.commit()
 
     def sector_frame(self,frame):
@@ -590,6 +594,21 @@ class Window(QWidget):
         image=QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
         self.video.setPixmap(QPixmap.fromImage(image).scaled(self.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
 
+    def show_statistics(self):
+        if self.statistics_window is not None and self.statistics_window.isVisible():
+            self.statistics_window.raise_()
+            self.statistics_window.activateWindow()
+            return
+        try:
+            from statistics_window import StatisticsWindow
+        except ImportError:
+            QMessageBox.warning(self,"Статистика","Установите зависимости: install.bat")
+            return
+        if self.statistics_window is not None:
+            self.statistics_window.deleteLater()
+        self.statistics_window=StatisticsWindow(self.db,self.sectors,self)
+        self.statistics_window.show()
+
     def journal(self):
         sector=self.selected_sector()
         if sector:
@@ -601,6 +620,8 @@ class Window(QWidget):
 
     def closeEvent(self,event):
         self.stop_camera()
+        if self.statistics_window is not None:
+            self.statistics_window.close()
         self.gpu_monitor.close()
         self.pool.shutdown(wait=True)
         self.db.close()
