@@ -10,16 +10,16 @@ def category(status):
         return "Отклонение"
     return "Неопределённо"
 
-def load_cycles(db, start, end, sector=None, operation=None, backend=None):
+def load_cycles(db, start, end, sector=None, operation=None, backend=None, tracking_mode=None):
     sql = """
     SELECT * FROM (
-      SELECT id, '' AS sector, name, created, duration, distance, visibility, status, backend FROM cycles
+      SELECT id, '' AS sector, name, created, duration, distance, visibility, status, backend, tracking_mode FROM cycles
       UNION ALL
-      SELECT id, sector, name, created, duration, distance, visibility, status, backend FROM sector_cycles
+      SELECT id, sector, name, created, duration, distance, visibility, status, backend, tracking_mode FROM sector_cycles
     ) WHERE date(created,'localtime') BETWEEN ? AND ?
     """
     args=[start,end]
-    for field,value in (("sector",sector),("name",operation),("backend",backend)):
+    for field,value in (("sector",sector),("name",operation),("backend",backend),("tracking_mode",tracking_mode)):
         if value is not None:
             sql += " AND "+field+"=?"
             args.append(value)
@@ -41,7 +41,7 @@ def summarize(rows):
     groups=defaultdict(list)
     for row in rows:
         counts[category(row[7])]+=1
-        groups[(row[1],row[2],row[8])].append(row)
+        groups[(row[1],row[2],row[8],row[9])].append(row)
     return {
       "count":len(rows),"counts":dict(counts),
       "mean":mean(durations) if durations else None,
