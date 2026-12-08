@@ -3,12 +3,14 @@ import json
 import cv2
 import numpy as np
 import mediapipe as mp
-from hand_backend import create_detector
+from arm_tracking import MotionTracker
 
 class Sector:
     def __init__(self, config):
         self.config = config
         self.backend_mode = 'cpu'
+        self.tracking_mode = 'hands'
+        self.lines = []
         self.detector = None
         self.last_ts = -1
         self.state = "Готов"
@@ -32,28 +34,11 @@ class Sector:
         cv2.fillPoly(mask,[polygon-[x,y]],255)
         crop = cv2.bitwise_and(crop,crop,mask=mask)
         if self.detector is None:
-            self.detector = create_detector(self.backend_mode,4)
+            self.detector = MotionTracker(self.tracking_mode,self.backend_mode)
         self.last_ts = max(self.last_ts+1,ts)
-        result = self.detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB,data=cv2.cvtColor(crop,cv2.COLOR_BGR2RGB)),self.last_ts)
-        hands = {}
-        dots = []
-        ambiguous = len(result.hand_landmarks)!=2
-        for points,labels in zip(result.hand_landmarks,result.handedness):
-            if not labels or labels[0].score<.6:
-                ambiguous=True
-                continue
-            name=labels[0].category_name
-            if name in hands:
-                ambiguous=True
-            coords=[(int(p.x*bw),int(p.y*bh)) for p in points]
-            if any(not (0<=a<bw and 0<=b<bh and mask[b,a]) for a,b in coords):
-                ambiguous=True
-                continue
-            hands[name]=[v for p in points for v in (p.x,p.y)]
-            dots.extend((x+a,y+b) for a,b in coords)
-        if ambiguous or set(hands)!={"Left","Right"}:
-            return None,polygon,dots
-        return hands["Left"]+hands["Right"],polygon,dots
+        points,dots,lines=self.detector.process(crop,self.last_ts,mask)
+        self.lines=[((x+a,y+b),(x+c,y+d)) for (a,b),(c,d) in lines]
+        return points,polygon,[(x+a,y+b) for a,b in dots]
 
 def draw_polygon(frame, existing):
     h,w=frame.shape[:2]
