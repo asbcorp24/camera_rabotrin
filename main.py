@@ -28,7 +28,7 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin v0.7 — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.8 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
         self.pool = ThreadPoolExecutor(max_workers=4)
@@ -50,6 +50,7 @@ class Window(QWidget):
         self.auto = None
         self.stages = []
         self.samples = []
+        self.sample_times=[]
         self.missing = self.total = 0
         self.started = 0
         self.db = sqlite3.connect(DATA / "operations.sqlite")
@@ -65,6 +66,8 @@ class Window(QWidget):
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_cycles(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
         self.db.execute('CREATE TABLE IF NOT EXISTS motion_templates(id INTEGER PRIMARY KEY, sector TEXT, mode TEXT, backend TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)')
         migrate(self.db)
+        from motion_charts import migrate_motion
+        migrate_motion(self.db)
         for table in ('cycles','sector_cycles'):
             if 'tracking_mode' not in {r[1] for r in self.db.execute('PRAGMA table_info('+table+')')}:
                 self.db.execute("ALTER TABLE "+table+" ADD COLUMN tracking_mode TEXT DEFAULT 'hands'")
@@ -223,7 +226,7 @@ class Window(QWidget):
             requested=self.backend_choice.currentData()
             self.tracking_mode=self.tracking_choice.currentData()
             self.detector=MotionTracker(self.tracking_mode,requested)
-            self.backend_mode='dml' if hasattr(self.detector.hands,'backend') else 'cpu'
+            self.backend_mode='dml' if (hasattr(self.detector.hands,'backend') or hasattr(self.detector.pose,'backend')) else 'cpu'
             for sector in self.sectors:
                 sector.backend_mode=self.backend_mode
                 sector.tracking_mode=self.tracking_mode
@@ -285,7 +288,7 @@ class Window(QWidget):
             instant=1/max(.001,now-self.last_frame_time)
             self.frame_rate=.85*self.frame_rate+.15*instant
         self.last_frame_time=now
-        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | {self.tracking_mode} | {'DirectML кисти; Pose CPU' if self.backend_mode=='dml' else 'CPU'} | {self.rectifier.backend}")
+        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | {self.tracking_mode} | {'DirectML (CPU fallback возможен)' if self.backend_mode=='dml' else 'CPU'} | {self.rectifier.backend}")
         if not ok:
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
@@ -322,7 +325,8 @@ class Window(QWidget):
             hit = self.auto.feed(time.monotonic(),points)
             if hit:
                 distance,name,duration,ref,sample,stages = hit
-                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить",self.backend_mode,self.tracking_mode))
+                cur=self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить",self.backend_mode,self.tracking_mode))
+                self.save_motion("cycles",cur.lastrowid,sample,self.auto.last_times)
                 self.db.commit()
                 self.status.setText(f"Совпадение: {name}; {duration:.1f} с; DTW {distance:.4f}")
             elif points is None:
@@ -331,6 +335,7 @@ class Window(QWidget):
             self.total += 1
             if points is not None:
                 self.samples.append(points)
+                self.sample_times.append(time.monotonic())
             else:
                 self.missing += 1
             self.status.setText(f"Запись: {self.total} кадров; валидные кадры: {len(self.samples)}")
@@ -347,6 +352,7 @@ class Window(QWidget):
         self.mode = mode
         self.stages = []
         self.samples = []
+        self.sample_times=[]
         self.total = self.missing = 0
         self.started = time.monotonic()
 
@@ -393,9 +399,10 @@ class Window(QWidget):
         distance,name,ref_duration,tol = min((compare(points,self.samples),name,t,tol) for name,t,points,tol,stages in templates)
         status = "Сходство с эталоном" if distance <= tol else "Требуется проверка"
         if self.active_sector:
-            self.log_sector(self.active_sector,name,duration,distance,visibility,status)
+            self.log_sector(self.active_sector,name,duration,distance,visibility,status,self.samples,self.sample_times)
         else:
-            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
+            cur=self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
+            self.save_motion("cycles",cur.lastrowid,self.samples,self.sample_times)
         self.db.commit()
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
 
@@ -552,8 +559,14 @@ class Window(QWidget):
             sector.auto=None
             sector.state="Остановлен"
 
-    def log_sector(self,sector,name,duration,distance,visibility,status):
-        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
+    def save_motion(self,source,cycle_id,samples,times):
+        from motion_charts import store_motion
+        store_motion(self.db,source,cycle_id,self.tracking_mode,samples,times)
+
+    def log_sector(self,sector,name,duration,distance,visibility,status,samples=None,times=None):
+        cur=self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
+        if samples is not None:
+            self.save_motion("sector_cycles",cur.lastrowid,samples,times)
         self.db.commit()
 
     def sector_frame(self,frame):
@@ -583,8 +596,8 @@ class Window(QWidget):
             if sector.auto:
                 hit=sector.auto.feed(now,points)
                 if hit:
-                    d,n,t,_,_,_=hit
-                    self.log_sector(sector,n,t,d,1.0,"Совпадение; проверить")
+                    d,n,t,_,sample,_=hit
+                    self.log_sector(sector,n,t,d,1.0,"Совпадение; проверить",sample,sector.auto.last_times)
                     sector.state=f"{n}: {t:.1f} с; DTW {d:.4f}"
                 elif points is None:
                     sector.state="Неопределённо: руки не видны или неоднозначны"
@@ -598,6 +611,7 @@ class Window(QWidget):
                     self.missing+=1
                 else:
                     self.samples.append(points)
+                    self.sample_times.append(now)
                 sector.state=f"Запись: {len(self.samples)}/{self.total} кадров"
         self.sector_status.setText(" | ".join(f"{i+1}. {s.config['name']}: {s.state}" for i,s in enumerate(self.sectors)))
         rgb=cv2.cvtColor(display,cv2.COLOR_BGR2RGB)
