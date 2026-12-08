@@ -15,6 +15,8 @@ from cycle_match import CycleMatcher
 import numpy as np
 import uuid
 from sectors import Sector, draw_polygon
+from capture import LiveCapture
+from concurrent.futures import ThreadPoolExecutor
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -22,9 +24,14 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin v0.3 — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.4 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.last_seq = -1
+        self.generation = -1
+        self.frame_rate = 0.0
+        self.last_frame_time = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.frame)
         self.mode = None
@@ -72,6 +79,15 @@ class Window(QWidget):
         self.source = QLineEdit(saved_source if isinstance(saved_source, str) else "0")
         self.auto_connect = QCheckBox("Подключаться при запуске")
         self.auto_connect.setChecked(settings.get("auto_connect") is True)
+        self.hardware = QCheckBox("D3D11VA")
+        self.hardware.setChecked(settings.get("hardware_decode", True) is True)
+        self.parallel = QCheckBox("Параллельные секторы")
+        self.parallel.setChecked(settings.get("parallel", True) is True)
+        self.fps_choice = QComboBox()
+        for fps in (5,10,15,20,25,30):
+            self.fps_choice.addItem(str(fps),fps)
+        idx=self.fps_choice.findData(settings.get("analysis_fps",15))
+        self.fps_choice.setCurrentIndex(idx if idx>=0 else 2)
         self.sector_choice = QComboBox()
         self.refresh_sectors()
         self.video = QLabel("Камера отключена")
@@ -88,6 +104,14 @@ class Window(QWidget):
             btn.clicked.connect(action)
             bar.addWidget(btn)
         layout.addLayout(bar)
+        perf = QHBoxLayout()
+        perf.addWidget(self.hardware)
+        perf.addWidget(self.parallel)
+        perf.addWidget(QLabel("Лимит FPS:"))
+        perf.addWidget(self.fps_choice)
+        self.perf_label = QLabel("Распознавание: MediaPipe CPU")
+        perf.addWidget(self.perf_label,1)
+        layout.addLayout(perf)
         layout.addWidget(self.video, 1)
         sector_bar = QHBoxLayout()
         sector_bar.addWidget(self.sector_choice)
@@ -114,6 +138,9 @@ class Window(QWidget):
         layout.addLayout(bar)
         layout.addWidget(self.status)
         self.auto_connect.toggled.connect(self.save_camera_settings)
+        self.hardware.toggled.connect(self.save_camera_settings)
+        self.parallel.toggled.connect(self.save_camera_settings)
+        self.fps_choice.currentIndexChanged.connect(self.change_fps)
         if settings_error:
             self.status.setText("Не удалось прочитать настройки камеры")
         elif self.auto_connect.isChecked() and self.source.text().strip():
@@ -127,13 +154,18 @@ class Window(QWidget):
         try:
             temporary = self.settings_path.with_suffix(".tmp")
             temporary.write_text(json.dumps({"source": source,
-                "auto_connect": self.auto_connect.isChecked()}, ensure_ascii=False, indent=2), encoding="utf-8")
+                "auto_connect": self.auto_connect.isChecked(), "hardware_decode":self.hardware.isChecked(), "parallel":self.parallel.isChecked(), "analysis_fps":self.fps_choice.currentData()}, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(self.settings_path)
         except OSError:
             self.status.setText("Не удалось сохранить настройки камеры")
             return False
         self.status.setText("Настройки камеры сохранены")
         return True
+
+    def change_fps(self, index):
+        if self.timer.isActive():
+            self.timer.setInterval(round(1000/self.fps_choice.currentData()))
+        self.save_camera_settings()
 
     def open_camera(self):
         self.stop_camera()
@@ -143,12 +175,10 @@ class Window(QWidget):
             return
         saved = self.save_camera_settings()
         if source.lower().startswith("rtsp://"):
-            self.cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [
-                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
-                cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+            self.cap = LiveCapture(source,self.hardware.isChecked())
         else:
             self.cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
-        if not self.cap.isOpened():
+        if not isinstance(self.cap,LiveCapture) and not self.cap.isOpened():
             self.stop_camera()
             self.status.setText("Не удалось открыть источник")
             return
@@ -164,9 +194,11 @@ class Window(QWidget):
             return
         self.clock = time.monotonic()
         self.last_ts = -1
-        fps = self.cap.get(cv2.CAP_PROP_FPS)
-        self.timer.start(max(10, round(1000 / fps)) if 1 <= fps <= 120 else 40)
-        self.status.setText("Камера подключена" if saved else "Камера подключена; настройки не сохранены")
+        self.last_seq=-1
+        self.generation=-1
+        self.last_frame_time=None
+        self.timer.start(round(1000/self.fps_choice.currentData()))
+        self.status.setText("Подключение RTSP..." if isinstance(self.cap,LiveCapture) else "Камера открыта")
 
     def stop_camera(self):
         self.timer.stop()
@@ -183,7 +215,37 @@ class Window(QWidget):
             self.detector = None
 
     def frame(self):
-        ok, frame = self.cap.read()
+        if isinstance(self.cap,LiveCapture):
+            seq,generation,frame,state,decoder=self.cap.snapshot()
+            if frame is None or (self.generation>=0 and generation!=self.generation):
+                if self.mode:
+                    self.mode=None
+                    self.active_sector=None
+                    self.status.setText("Связь прервана; запись отменена")
+                if self.auto:
+                    self.auto.buffer.clear()
+                for sector in self.sectors:
+                    if sector.auto:
+                        sector.auto.buffer.clear()
+                self.last_frame=None
+                self.last_frame_time=None
+                self.video.clear()
+                self.video.setText(state)
+                self.perf_label.setText(f"{state} | MediaPipe CPU")
+            self.generation=generation
+            if frame is None or seq==self.last_seq:
+                return
+            self.last_seq=seq
+            ok=True
+        else:
+            ok,frame=self.cap.read()
+            decoder="Обычный захват"
+        now=time.monotonic()
+        if self.last_frame_time is not None:
+            instant=1/max(.001,now-self.last_frame_time)
+            self.frame_rate=.85*self.frame_rate+.15*instant
+        self.last_frame_time=now
+        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | MediaPipe CPU")
         if not ok:
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
@@ -244,7 +306,7 @@ class Window(QWidget):
         self.video.setPixmap(QPixmap.fromImage(image).scaled(self.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
 
     def begin(self, mode):
-        if not self.timer.isActive() or self.mode or self.auto:
+        if not self.timer.isActive() or self.mode or self.auto or self.last_frame is None:
             return
         self.active_sector = self.selected_sector()
         if self.sectors and (self.active_sector is None or self.active_sector.auto is not None):
@@ -455,9 +517,10 @@ class Window(QWidget):
         display=frame.copy()
         now=time.monotonic()
         ts=int((now-self.clock)*1000)
+        futures = [self.pool.submit(sector.process,frame,ts) for sector in self.sectors] if self.parallel.isChecked() else None
         for index,sector in enumerate(self.sectors):
             try:
-                points,polygon,dots=sector.process(frame,ts)
+                points,polygon,dots=futures[index].result() if futures else sector.process(frame,ts)
             except Exception:
                 sector.close()
                 sector.state="Ошибка анализа"
@@ -507,6 +570,7 @@ class Window(QWidget):
 
     def closeEvent(self,event):
         self.stop_camera()
+        self.pool.shutdown(wait=True)
         self.db.close()
         event.accept()
 
