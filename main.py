@@ -17,6 +17,7 @@ import uuid
 from sectors import Sector, draw_polygon
 from capture import LiveCapture
 from hand_backend import create_detector
+from arm_tracking import MotionTracker
 from gpu_monitor import GPUMonitor
 from analytics import migrate
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,7 @@ DATA.mkdir(exist_ok=True)
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Camera Rabotrin v0.6 — анализ технологических движений")
+        self.setWindowTitle("Camera Rabotrin v0.7 — анализ технологических движений")
         self.resize(1000, 760)
         self.cap = self.detector = None
         self.pool = ThreadPoolExecutor(max_workers=4)
@@ -41,6 +42,7 @@ class Window(QWidget):
         self.rectifier = Rectifier()
         self.gpu_monitor = GPUMonitor()
         self.backend_mode = 'cpu'
+        self.tracking_mode='hands'
         self.fov = 0
         self.cx = self.cy = .5
         self.roi = None
@@ -61,7 +63,11 @@ class Window(QWidget):
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS gpu_templates(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS sector_cycles(id INTEGER PRIMARY KEY, sector TEXT, name TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, duration REAL, distance REAL, visibility REAL, status TEXT)")
+        self.db.execute('CREATE TABLE IF NOT EXISTS motion_templates(id INTEGER PRIMARY KEY, sector TEXT, mode TEXT, backend TEXT, name TEXT, duration REAL, points TEXT, tolerance REAL, stages TEXT)')
         migrate(self.db)
+        for table in ('cycles','sector_cycles'):
+            if 'tracking_mode' not in {r[1] for r in self.db.execute('PRAGMA table_info('+table+')')}:
+                self.db.execute("ALTER TABLE "+table+" ADD COLUMN tracking_mode TEXT DEFAULT 'hands'")
         self.statistics_window=None
         self.db.commit()
         try:
@@ -94,6 +100,10 @@ class Window(QWidget):
             self.backend_choice.addItem(title,mode)
         idx=self.backend_choice.findData(settings.get("hand_backend","cpu"))
         self.backend_choice.setCurrentIndex(max(0,idx))
+        self.tracking_choice=QComboBox()
+        for title,mode in (("Кисти","hands"),("Руки","arms"),("Руки + кисти","combined")):
+            self.tracking_choice.addItem(title,mode)
+        self.tracking_choice.setCurrentIndex(max(0,self.tracking_choice.findData(settings.get("tracking_mode","hands"))))
         self.opencl = QCheckBox("OpenCL")
         self.opencl.setChecked(settings.get("opencl",False) is True)
         self.parallel = QCheckBox("Параллельные секторы")
@@ -122,6 +132,7 @@ class Window(QWidget):
         perf = QHBoxLayout()
         perf.addWidget(self.hardware)
         perf.addWidget(self.backend_choice)
+        perf.addWidget(self.tracking_choice)
         perf.addWidget(self.opencl)
         perf.addWidget(self.parallel)
         perf.addWidget(QLabel("Лимит FPS:"))
@@ -163,6 +174,7 @@ class Window(QWidget):
         self.auto_connect.toggled.connect(self.save_camera_settings)
         self.hardware.toggled.connect(self.save_camera_settings)
         self.backend_choice.currentIndexChanged.connect(self.save_camera_settings)
+        self.tracking_choice.currentIndexChanged.connect(self.save_camera_settings)
         self.opencl.toggled.connect(self.save_camera_settings)
         self.parallel.toggled.connect(self.save_camera_settings)
         self.fps_choice.currentIndexChanged.connect(self.change_fps)
@@ -179,7 +191,7 @@ class Window(QWidget):
         try:
             temporary = self.settings_path.with_suffix(".tmp")
             temporary.write_text(json.dumps({"source": source,
-                "auto_connect": self.auto_connect.isChecked(), "hardware_decode":self.hardware.isChecked(), "parallel":self.parallel.isChecked(), "analysis_fps":self.fps_choice.currentData(), "hand_backend":self.backend_choice.currentData(), "opencl":self.opencl.isChecked()}, ensure_ascii=False, indent=2), encoding="utf-8")
+                "auto_connect": self.auto_connect.isChecked(), "hardware_decode":self.hardware.isChecked(), "parallel":self.parallel.isChecked(), "analysis_fps":self.fps_choice.currentData(), "hand_backend":self.backend_choice.currentData(), "opencl":self.opencl.isChecked(), "tracking_mode":self.tracking_choice.currentData()}, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(self.settings_path)
         except OSError:
             self.status.setText("Не удалось сохранить настройки камеры")
@@ -209,10 +221,12 @@ class Window(QWidget):
             return
         try:
             requested=self.backend_choice.currentData()
-            self.detector=create_detector(requested,4)
-            self.backend_mode='dml' if hasattr(self.detector,'backend') else 'cpu'
+            self.tracking_mode=self.tracking_choice.currentData()
+            self.detector=MotionTracker(self.tracking_mode,requested)
+            self.backend_mode='dml' if hasattr(self.detector.hands,'backend') else 'cpu'
             for sector in self.sectors:
                 sector.backend_mode=self.backend_mode
+                sector.tracking_mode=self.tracking_mode
             self.rectifier.opencl=self.opencl.isChecked()
         except Exception as e:
             self.stop_camera()
@@ -271,7 +285,7 @@ class Window(QWidget):
             instant=1/max(.001,now-self.last_frame_time)
             self.frame_rate=.85*self.frame_rate+.15*instant
         self.last_frame_time=now
-        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | {getattr(self.detector,'backend','MediaPipe CPU')} | {self.rectifier.backend}")
+        self.perf_label.setText(f"{self.frame_rate:.1f} FPS | {decoder} | {self.tracking_mode} | {'DirectML кисти; Pose CPU' if self.backend_mode=='dml' else 'CPU'} | {self.rectifier.backend}")
         if not ok:
             self.stop_camera()
             self.status.setText("Конец видео или потеря сигнала; незавершённая запись отменена")
@@ -290,47 +304,36 @@ class Window(QWidget):
                 self.stop_camera()
                 self.status.setText("Область вне кадра; настройте заново")
                 return
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         ts = max(self.last_ts + 1, int((time.monotonic() - self.clock)*1000))
         self.last_ts = ts
         try:
-            result = self.detector.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+            points,dots,lines=self.detector.process(frame,ts)
         except Exception as e:
             self.stop_camera()
             self.status.setText(str(e))
             return
-        hands = {}
-        ambiguous = len(result.hand_landmarks)!=2
-        h,w = rgb.shape[:2]
-        for landmarks, categories in zip(result.hand_landmarks, result.handedness):
-            if not categories or categories[0].score < 0.6:
-                continue
-            label = categories[0].category_name
-            if label in hands:
-                hands[label] = None
-                continue
-            hands[label] = [v for p in landmarks for v in (p.x,p.y)]
-            for p in landmarks:
-                cv2.circle(rgb, (int(p.x*w),int(p.y*h)), 3, (30,220,100), -1)
-        if ambiguous:
-            hands.clear()
+        rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
+        h,w=rgb.shape[:2]
+        for a,b in lines:
+            cv2.line(rgb,a,b,(60,150,255),2)
+        for dot in dots:
+            cv2.circle(rgb,dot,3,(30,220,100),-1)
         if self.auto:
-            points = hands["Left"] + hands["Right"] if hands.get("Left") is not None and hands.get("Right") is not None else None
             hit = self.auto.feed(time.monotonic(),points)
             if hit:
                 distance,name,duration,ref,sample,stages = hit
-                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить",self.backend_mode))
+                self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,1.0,"Автоматическое совпадение; проверить",self.backend_mode,self.tracking_mode))
                 self.db.commit()
                 self.status.setText(f"Совпадение: {name}; {duration:.1f} с; DTW {distance:.4f}")
             elif points is None:
                 self.status.setText("Авто: недостаточная видимость; окно сброшено")
         if self.mode:
             self.total += 1
-            if hands.get("Left") is not None and hands.get("Right") is not None:
-                self.samples.append(hands["Left"] + hands["Right"])
+            if points is not None:
+                self.samples.append(points)
             else:
                 self.missing += 1
-            self.status.setText(f"Запись: {self.total} кадров; обе руки видны: {len(self.samples)}")
+            self.status.setText(f"Запись: {self.total} кадров; валидные кадры: {len(self.samples)}")
         image = QImage(rgb.data,w,h,rgb.strides[0],QImage.Format.Format_RGB888).copy()
         self.video.setPixmap(QPixmap.fromImage(image).scaled(self.video.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
 
@@ -364,7 +367,7 @@ class Window(QWidget):
         duration = time.monotonic()-self.started
         visibility = len(self.samples)/max(1,self.total)
         if visibility < 0.95 or len(self.samples)<10:
-            self.status.setText("Недостаточная видимость обеих рук. Результат неопределён.")
+            self.status.setText("Недостаточная видимость выбранных точек. Результат неопределён.")
             return
         if mode == "reference":
             name,ok = QInputDialog.getText(self,"Эталон","Название операции:")
@@ -372,7 +375,9 @@ class Window(QWidget):
                 tol,accepted = QInputDialog.getDouble(self,"Допуск","Расстояние DTW (нормированные координаты):",.04,.001,.3,3)
                 if not accepted:
                     return
-                if self.backend_mode=="dml":
+                if self.tracking_mode!="hands":
+                    self.db.execute("INSERT INTO motion_templates(sector,mode,backend,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?,?,?)",(self.active_sector.config["id"] if self.active_sector else "",self.tracking_mode,self.backend_mode,name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
+                elif self.backend_mode=="dml":
                     self.db.execute("INSERT INTO gpu_templates(sector,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?)",(self.active_sector.config["id"] if self.active_sector else "",name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
                 elif self.active_sector:
                     self.db.execute("INSERT INTO sector_templates(sector,name,duration,points,tolerance,stages) VALUES(?,?,?,?,?,?)",(self.active_sector.config["id"],name.strip(),duration,json.dumps(self.samples),tol,json.dumps(self.stages)))
@@ -390,11 +395,14 @@ class Window(QWidget):
         if self.active_sector:
             self.log_sector(self.active_sector,name,duration,distance,visibility,status)
         else:
-            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?)",(name,duration,distance,visibility,status,self.backend_mode))
+            self.db.execute("INSERT INTO cycles(name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?)",(name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
         self.db.commit()
         self.status.setText(f"{name}: {duration:.1f} с (эталон {ref_duration:.1f} с), DTW {distance:.4f}. {status}")
 
     def templates(self, sector=None):
+        if self.tracking_mode!="hands":
+            rows=self.db.execute("SELECT name,duration,points,tolerance,stages FROM motion_templates WHERE sector=? AND mode=? AND backend=?",(sector.config["id"] if sector else "",self.tracking_mode,self.backend_mode)).fetchall()
+            return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
         if self.backend_mode=='dml':
             rows=self.db.execute('SELECT name,duration,points,tolerance,stages FROM gpu_templates WHERE sector=?',(sector.config['id'] if sector else '',)).fetchall()
             return [(n,t,json.loads(p),tol,json.loads(stages)) for n,t,p,tol,stages in rows]
@@ -494,6 +502,7 @@ class Window(QWidget):
                 return
             sector=Sector({"id":uuid.uuid4().hex,"name":name.strip(),"polygon":polygon})
             sector.backend_mode=self.backend_mode
+            sector.tracking_mode=self.tracking_mode
             self.sectors.append(sector)
             try:
                 self.save_sectors()
@@ -544,7 +553,7 @@ class Window(QWidget):
             sector.state="Остановлен"
 
     def log_sector(self,sector,name,duration,distance,visibility,status):
-        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status,backend) VALUES(?,?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status,self.backend_mode))
+        self.db.execute("INSERT INTO sector_cycles(sector,name,duration,distance,visibility,status,backend,tracking_mode) VALUES(?,?,?,?,?,?,?,?)",(sector.config["id"],name,duration,distance,visibility,status,self.backend_mode,self.tracking_mode))
         self.db.commit()
 
     def sector_frame(self,frame):
@@ -567,6 +576,8 @@ class Window(QWidget):
             cv2.polylines(display,[polygon],True,color,2)
             x,y=polygon[0]
             cv2.putText(display,str(index+1),(int(x),max(18,int(y))),cv2.FONT_HERSHEY_SIMPLEX,.7,color,2)
+            for a,b in sector.lines:
+                cv2.line(display,a,b,color,2)
             for dot in dots:
                 cv2.circle(display,dot,3,color,-1)
             if sector.auto:
@@ -580,7 +591,7 @@ class Window(QWidget):
             elif points is None:
                 sector.state="Неопределённо"
             elif not self.mode or self.active_sector is not sector:
-                sector.state="Две кисти видны"
+                sector.state="Контрольные точки видны"
             if self.mode and self.active_sector is sector:
                 self.total+=1
                 if points is None:
