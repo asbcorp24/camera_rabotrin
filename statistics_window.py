@@ -39,6 +39,9 @@ class StatisticsWindow(QDialog):
         self.sector=QComboBox()
         self.operation=QComboBox()
         self.backend=QComboBox()
+        self.tracking=QComboBox()
+        for title,key in (("Все режимы",None),("Кисти","hands"),("Руки","arms"),("Руки + кисти","combined")):
+            self.tracking.addItem(title,key)
         self.sector.addItem("Все секторы",None)
         ids={r[0] for r in db.execute("SELECT DISTINCT sector FROM sector_cycles")}
         for key in sorted(ids|set(self.sectors)):
@@ -48,7 +51,7 @@ class StatisticsWindow(QDialog):
             self.operation.addItem(name,name)
         for title,key in (("Все бэкенды",None),("CPU","cpu"),("DirectML","dml"),("Старые записи","unknown")):
             self.backend.addItem(title,key)
-        for widget in (self.sector,self.operation,self.backend):
+        for widget in (self.sector,self.operation,self.backend,self.tracking):
             filters.addWidget(widget)
         layout.addLayout(filters)
         buttons=QHBoxLayout()
@@ -111,7 +114,7 @@ class StatisticsWindow(QDialog):
         else:
             self.rows=load_cycles(self.db,self.start.date().toString("yyyy-MM-dd"),
                 self.end.date().toString("yyyy-MM-dd"),self.sector.currentData(),
-                self.operation.currentData(),self.backend.currentData())
+                self.operation.currentData(),self.backend.currentData(),self.tracking.currentData())
         stats=summarize(self.rows)
         counts=stats["counts"]
         if self.start.date()<=self.end.date():
@@ -125,20 +128,20 @@ class StatisticsWindow(QDialog):
                 f"Видимость записанных циклов: {fmt(None if stats['visibility'] is None else stats['visibility']*100,1)}%")
         self.draw_charts()
         groups=[]
-        for (sector,name,backend),rows in sorted(stats["groups"].items()):
+        for (sector,name,backend,mode),rows in sorted(stats["groups"].items()):
             s=summarize(rows)
-            groups.append([self.sector_name(sector),name,backend,len(rows),fmt(s["mean"]),fmt(s["median"]),
+            groups.append([self.sector_name(sector),name,backend,mode,len(rows),fmt(s["mean"]),fmt(s["median"]),
                 fmt(s["min"]),fmt(s["max"]),fmt(s["std"]),fmt(s["distance"],4),
                 s["counts"].get("Сходство",0),s["counts"].get("Кандидат авто",0),
                 s["counts"].get("Отклонение",0),s["counts"].get("Неопределённо",0)])
-        self.fill(self.groups,["Сектор","Операция","Бэкенд","Записей","Среднее, с","Медиана, с","Мин","Макс","Ст. откл.","DTW","Сходство","Авто","Отклонения","Неопределённо"],groups)
-        self.fill(self.details,["Дата (локальная)","Сектор","Операция","Бэкенд","Длительность, с","DTW","Видимость, %","Результат"],
+        self.fill(self.groups,["Сектор","Операция","Бэкенд","Режим","Записей","Среднее, с","Медиана, с","Мин","Макс","Ст. откл.","DTW","Сходство","Авто","Отклонения","Неопределённо"],groups)
+        self.fill(self.details,["Дата (локальная)","Сектор","Операция","Бэкенд","Режим","Длительность, с","DTW","Видимость, %","Результат"],
             [self.display_row(r) for r in reversed(self.rows[-10000:])])
         self.tabs.setTabText(2,f"Журнал ({min(len(self.rows),10000)}/{len(self.rows)})")
 
     def display_row(self,r):
         dt=local_date(r[3])
-        return [dt.strftime("%d.%m.%Y %H:%M:%S") if dt else r[3],self.sector_name(r[1]),r[2],r[8],
+        return [dt.strftime("%d.%m.%Y %H:%M:%S") if dt else r[3],self.sector_name(r[1]),r[2],r[8],r[9],
                 fmt(r[4]),fmt(r[5],4),fmt(None if r[6] is None else r[6]*100,1),r[7]]
 
     def fill(self,table,headers,rows):
@@ -205,7 +208,7 @@ class StatisticsWindow(QDialog):
         try:
             with open(path,"w",encoding="utf-8-sig",newline="") as f:
                 writer=csv.writer(f,delimiter=";")
-                writer.writerow(["Дата","Сектор","Операция","Бэкенд","Длительность, с","DTW","Видимость, %","Результат"])
+                writer.writerow(["Дата","Сектор","Операция","Бэкенд","Режим","Длительность, с","DTW","Видимость, %","Результат"])
                 for row in self.rows:
                     writer.writerow([("'"+v) if isinstance(v,str) and v.startswith(("=","+","-","@")) else v for v in self.display_row(row)])
         except OSError as exc:
