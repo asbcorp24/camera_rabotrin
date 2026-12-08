@@ -2,6 +2,7 @@ import cv2
 import numpy as np
 import mediapipe as mp
 from hand_backend import create_detector
+from pose_backend import DirectMLPose
 
 ARM_IDS=(11,13,15,12,14,16)
 LINKS=((0,1),(1,2),(3,4),(4,5),(0,3))
@@ -23,7 +24,16 @@ class MotionTracker:
             if mode!="arms":
                 self.hands=create_detector(backend,4)
             if mode!="hands":
-                self.pose=mp.tasks.vision.PoseLandmarker.create_from_options(
+                if backend in ("dml","auto") and (self.hands is None or hasattr(self.hands,"backend")):
+                    try:
+                        self.pose=DirectMLPose()
+                    except Exception:
+                        if backend=="dml": raise
+                        if self.hands is not None:
+                            self.hands.close()
+                            self.hands=create_detector("cpu",4)
+                if self.pose is None:
+                    self.pose=mp.tasks.vision.PoseLandmarker.create_from_options(
                     mp.tasks.vision.PoseLandmarkerOptions(
                         base_options=mp.tasks.BaseOptions(model_asset_path="models/pose_landmarker_lite.task"),
                         running_mode=mp.tasks.vision.RunningMode.VIDEO,num_poses=2))
